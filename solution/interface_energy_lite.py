@@ -2,22 +2,126 @@
 
 This module intentionally depends only on the Python standard library.  It is
 an independent educational potential and is not a Ref2015 implementation.
+
+In addition to the original :func:`score_interface` API, the module exposes two
+forward-mode automatic-differentiation helpers:
+
+``score_interface_parameter_value_and_grad(packet)``
+    Returns bound, unbound, and bound-minus-unbound values plus their gradients
+    with respect to the eight entries of ``packet["parameters"]``.  Derivatives
+    use the raw parameter coordinates and the stable order in
+    ``PARAMETER_ORDER``; they are not log-parameter or normalized derivatives.
+
+``score_interface_parameter_jvp(packet, tangent)``
+    Returns the same values and their Jacobian-vector products for one tangent
+    dictionary in those raw parameter coordinates.
+
+Both helpers differentiate the exact five-term educational potential evaluated
+by ``score_interface``.  Atom coordinates, atom properties, chain groups, and
+the bound-to-unbound translation are held fixed.  ``compute_forces`` is still
+validated but does not change a parameter derivative; coordinate forces remain
+available only through ``score_interface``.  These helpers do not differentiate
+Rosetta, AlphaFold, Ref2015, structure generation, or a relaxation trajectory,
+and make no numerical-equivalence claim about them.
 """
 
-from __future__ import annotations
+from __future__ import absolute_import, division, print_function
 
 import math
 
 
 TERM_NAMES = ("lj_repulsive", "lj_attractive", "coulomb", "hbond", "sasa")
-PARAMETER_NAMES = {
+PARAMETER_ORDER = (
     "cutoff", "switch_distance", "dielectric", "probe_radius",
     "solvation_gamma", "hbond_strength", "hbond_distance", "hbond_width",
-}
+)
+PARAMETER_NAMES = set(PARAMETER_ORDER)
 ATOM_NAMES = {
     "id", "chain", "residue", "coord", "sigma", "epsilon", "charge",
     "sasa_radius", "donor_direction", "acceptor_direction",
 }
+
+
+class _Dual:
+    """A dense forward-mode dual number with a fixed tangent coordinate."""
+
+    __slots__ = ("value", "tangent")
+
+    def __init__(self, value, tangent):
+        self.value = float(value)
+        self.tangent = tuple(float(item) for item in tangent)
+
+    def _coerce(self, other):
+        if isinstance(other, _Dual):
+            if len(other.tangent) != len(self.tangent):
+                raise ValueError("dual tangent dimensions differ")
+            return other
+        return _Dual(other, (0.0,) * len(self.tangent))
+
+    def __add__(self, other):
+        other = self._coerce(other)
+        return _Dual(self.value + other.value,
+                     tuple(a + b for a, b in zip(self.tangent, other.tangent)))
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        other = self._coerce(other)
+        return _Dual(self.value - other.value,
+                     tuple(a - b for a, b in zip(self.tangent, other.tangent)))
+
+    def __rsub__(self, other):
+        other = self._coerce(other)
+        return other.__sub__(self)
+
+    def __mul__(self, other):
+        other = self._coerce(other)
+        return _Dual(
+            self.value * other.value,
+            tuple(a * other.value + b * self.value
+                  for a, b in zip(self.tangent, other.tangent)),
+        )
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        other = self._coerce(other)
+        if other.value == 0.0:
+            raise ValueError("division by zero in parameter AD")
+        denominator = other.value * other.value
+        return _Dual(
+            self.value / other.value,
+            tuple((a * other.value - b * self.value) / denominator
+                  for a, b in zip(self.tangent, other.tangent)),
+        )
+
+    def __rtruediv__(self, other):
+        other = self._coerce(other)
+        return other.__truediv__(self)
+
+    def __pow__(self, exponent):
+        if not isinstance(exponent, (int, float)) or isinstance(exponent, bool):
+            return NotImplemented
+        value = self.value ** exponent
+        if exponent == 0:
+            factor = 0.0
+        else:
+            factor = exponent * (self.value ** (exponent - 1))
+        return _Dual(value, tuple(factor * item for item in self.tangent))
+
+    def __neg__(self):
+        return _Dual(-self.value, tuple(-item for item in self.tangent))
+
+
+def _primal(value):
+    return value.value if isinstance(value, _Dual) else value
+
+
+def _exp(value):
+    if not isinstance(value, _Dual):
+        return math.exp(value)
+    primal = math.exp(value.value)
+    return _Dual(primal, tuple(primal * item for item in value.tangent))
 
 
 def _number(value):
@@ -137,9 +241,9 @@ def _validate(packet):
 def _switch(distance, parameters):
     start = parameters["switch_distance"]
     cutoff = parameters["cutoff"]
-    if distance <= start:
+    if distance <= _primal(start):
         return 1.0
-    if distance >= cutoff:
+    if distance >= _primal(cutoff):
         return 0.0
     fraction = (distance - start) / (cutoff - start)
     return 1.0 - 3.0 * fraction * fraction + 2.0 * fraction * fraction * fraction
@@ -151,7 +255,7 @@ def _oriented_hbond(donor, acceptor, unit_delta, distance, scale, parameters):
     donor_cosine = max(0.0, sum(donor[k] * unit_delta[k] for k in range(3)))
     acceptor_cosine = max(0.0, -sum(acceptor[k] * unit_delta[k] for k in range(3)))
     offset = (distance - parameters["hbond_distance"]) / parameters["hbond_width"]
-    radial = math.exp(-0.5 * offset * offset)
+    radial = _exp(-0.5 * offset * offset)
     return (-parameters["hbond_strength"] * radial * donor_cosine ** 2
             * acceptor_cosine ** 2 * scale)
 
@@ -192,13 +296,13 @@ def _state(atoms, coordinates, parameters):
                 contributions[atoms[j]["residue_key"]][term] += 0.5 * value
             reach = (atoms[i]["sasa_radius"] + atoms[j]["sasa_radius"]
                      + 2.0 * parameters["probe_radius"])
-            overlap = math.exp(-((distance / reach) ** 6))
+            overlap = _exp(-((distance / reach) ** 6))
             occlusion[i] += overlap
             occlusion[j] += overlap
     for index, atom in enumerate(atoms):
         expanded = atom["sasa_radius"] + parameters["probe_radius"]
         energy = (parameters["solvation_gamma"] * 4.0 * math.pi * expanded ** 2
-                  * math.exp(-occlusion[index]))
+                  * _exp(-occlusion[index]))
         totals["sasa"] += energy
         contributions[atom["residue_key"]]["sasa"] += energy
     return totals, contributions
@@ -259,3 +363,104 @@ def score_interface(packet):
         "per_residue": per_residue,
         "forces": forces,
     }
+
+
+def _make_parameter_duals(parameters, tangent):
+    result = {}
+    for index, name in enumerate(PARAMETER_ORDER):
+        coordinate = [0.0] * len(PARAMETER_ORDER)
+        coordinate[index] = tangent[index]
+        result[name] = _Dual(parameters[name], coordinate)
+    return result
+
+
+def _dual_section(terms):
+    """Serialize a term dictionary containing dual or ordinary scalars."""
+    result_terms = {}
+    total = _Dual(0.0, (0.0,) * len(PARAMETER_ORDER))
+    for name in TERM_NAMES:
+        value = terms[name]
+        value = _as_parameter_dual(value)
+        result_terms[name] = {"value": value.value,
+                              "gradient": list(value.tangent)}
+        total = total + value
+    return {
+        "terms": result_terms,
+        "total": {"value": total.value, "gradient": list(total.tangent)},
+    }
+
+
+def _as_parameter_dual(value):
+    if isinstance(value, _Dual):
+        return value
+    return _Dual(value, (0.0,) * len(PARAMETER_ORDER))
+
+
+def _parameter_sections(packet, tangent):
+    """Evaluate bound, unbound, and delta terms on one parameter tangent."""
+    atoms, moving_group, distance, direction, parameters = _validate(packet)
+    if len(tangent) != len(PARAMETER_ORDER):
+        raise ValueError("parameter tangent must have eight entries")
+    if any(not _number(item) for item in tangent):
+        raise ValueError("parameter tangent must contain finite real values")
+    dual_parameters = _make_parameter_duals(parameters, tangent)
+    coordinates = [atom["coord"] for atom in atoms]
+    bound, unbound, delta, _, _ = _evaluate(
+        atoms, coordinates, moving_group, distance, direction, dual_parameters
+    )
+    return {
+        "bound": _dual_section(bound),
+        "unbound": _dual_section(unbound),
+        "delta": _dual_section(delta),
+    }
+
+
+def score_interface_parameter_value_and_grad(packet):
+    """Return parameter values and the full gradient of the interface energy.
+
+    The derivative coordinates are the eight raw positive values in
+    ``PARAMETER_ORDER``.  For every bound/unbound/delta term and total, the
+    result contains ``{"value": float, "gradient": [float, ...]}``.  The
+    packet's atom coordinates and all atom properties are constants for this
+    derivative.  This is a clean-room derivative of this module's educational
+    potential only; it is not a derivative of Rosetta, Ref2015, AlphaFold
+    inference, or a structure-relaxation trajectory.
+    """
+    # Each parameter receives one distinct tangent component.  A single
+    # evaluation therefore carries the full eight-coordinate gradient.
+    sections = _parameter_sections(packet, [1.0] * len(PARAMETER_ORDER))
+    result = {"parameter_order": list(PARAMETER_ORDER)}
+    result.update(sections)
+    return result
+
+
+def score_interface_parameter_jvp(packet, tangent):
+    """Return values and one JVP for a raw parameter tangent.
+
+    ``tangent`` is a dictionary with exactly the eight keys in
+    ``PARAMETER_ORDER``.  The output schema matches
+    :func:`score_interface_parameter_value_and_grad`, except each scalar uses
+    ``{"value": float, "jvp": float}``.  Coordinates and atom properties are
+    held fixed.  This remains a derivative of the bounded educational
+    potential, never of a licensed Rosetta runtime or Ref2015.
+    """
+    if not isinstance(tangent, dict) or set(tangent) != PARAMETER_NAMES:
+        raise ValueError("parameter tangent keys differ from the parameter schema")
+    vector = [tangent[name] for name in PARAMETER_ORDER]
+    sections = _parameter_sections(packet, vector)
+    result = {"parameter_order": list(PARAMETER_ORDER)}
+    for section_name in ("bound", "unbound", "delta"):
+        source = sections[section_name]
+        result[section_name] = {"terms": {}, "total": {}}
+        for term in TERM_NAMES:
+            item = source["terms"][term]
+            result[section_name]["terms"][term] = {
+                "value": item["value"],
+                "jvp": sum(item["gradient"]),
+            }
+        item = source["total"]
+        result[section_name]["total"] = {
+            "value": item["value"],
+            "jvp": sum(item["gradient"]),
+        }
+    return result
